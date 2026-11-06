@@ -218,10 +218,15 @@ func main() {
 	raftDataDir := flag.String("raft-data-dir", "", "Raft data directory for persistent state")
 	raftBootstrap := flag.Bool("raft-bootstrap", false, "bootstrap a new Raft cluster on this node")
 	raftPeers := flag.String("raft-peers", "", "comma-separated raft peers as nodeID=host:port")
+	raftGRPCPeers := flag.String("raft-grpc-peers", "", "comma-separated nodeID=host:port gRPC addresses for Raft peers")
 	raftJoinAddr := flag.String("raft-join-addr", "", "existing cluster gRPC address to join")
 	leaderLease := flag.Duration("leader-lease", 0, "leadership lease time (e.g. 60s). If > 0, leader will step down after this time.")
+	batchSize := flag.Int("batch-size", 1, "transactions per processing batch")
 	publisherType := flag.String("publisher-type", "local", "settlement publisher type: local or evm")
 	flag.Parse()
+	if *batchSize < 1 {
+		log.Fatal("batch-size must be at least 1")
+	}
 
 	// ── Privacy layer initialisation ──────────────────────────────────────
 	// Must be called before any encrypt/decrypt operations.
@@ -284,6 +289,29 @@ func main() {
 	// Initialise early so the batch-processing goroutine below can call
 	// rpcServer.PublishCommitment() once it is ready.
 	rpcServer := rpc.NewServer(orderedLog)
+	if *raftGRPCPeers != "" {
+		grpcPeers, err := parseRaftPeers(*raftGRPCPeers)
+		if err != nil {
+			log.Fatalf("invalid raft-grpc-peers: %v", err)
+		}
+		raftPeerList, err := parseRaftPeers(*raftPeers)
+		if err != nil {
+			log.Fatalf("invalid raft-peers: %v", err)
+		}
+		grpcByID := make(map[string]string)
+		for _, peer := range grpcPeers {
+			grpcByID[peer.ID] = peer.Address
+		}
+		addresses := make(map[string]string)
+		for _, peer := range raftPeerList {
+			address := grpcByID[peer.ID]
+			if address == "" {
+				log.Fatalf("missing gRPC address for peer %s", peer.ID)
+			}
+			addresses[peer.Address] = address
+		}
+		rpcServer.SetPeerGRPC(addresses)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -321,8 +349,7 @@ func main() {
 			default:
 			}
 
-			batchSize := 1000
-			batch := mempool.DrainWait(ctx, batchSize)
+			batch := mempool.DrainWait(ctx, *batchSize)
 			if len(batch) == 0 {
 				continue
 			}
@@ -363,6 +390,9 @@ func main() {
 			_, batchErr := privacy.DecryptBatch(ciphertexts, pubKey, secKey)
 			if batchErr == nil {
 				fmt.Printf("Successfully decrypted batch of %d\n", len(batch))
+				for _, tx := range batch {
+					rpcServer.CompleteTx(tx.Ciphertext, &pb.ProcessResult{Processed: true, SequenceId: tx.ID, BatchCommitment: batchCommitment})
+				}
 				continue
 			}
 
@@ -371,8 +401,10 @@ func main() {
 				_, decErr := privacy.DecryptSingle(tx.Ciphertext, pubKey, secKey)
 				if decErr != nil {
 					log.Printf("failed to decrypt tx ID=%d: %v", tx.ID, decErr)
+					rpcServer.CompleteTx(tx.Ciphertext, &pb.ProcessResult{SequenceId: tx.ID, BatchCommitment: batchCommitment, ErrorMessage: decErr.Error()})
 					continue
 				}
+				rpcServer.CompleteTx(tx.Ciphertext, &pb.ProcessResult{Processed: true, SequenceId: tx.ID, BatchCommitment: batchCommitment})
 			}
 		}
 	}()

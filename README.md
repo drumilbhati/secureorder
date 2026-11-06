@@ -303,7 +303,22 @@ CGO_ENABLED=1 go build -o bin/client ./cmd/client
 CGO_ENABLED=1 go build -o bin/rpc-loadtest ./cmd/rpc-loadtest
 ```
 
-### 3. Kubernetes Deployment (Autoscaling)
+### Local interactive client
+
+After building, run the sequencer in one terminal and the client in another:
+
+```bash
+./bin/sequencer -batch-size=1
+./bin/client -side=BUY -pair=ETH/USDC -amount=1.5 -price=3200
+```
+
+The client waits for decryption and displays its sequence ID and batch commitment. It exits with an error if decryption fails or the wait times out. Use `-timeout=60s` for a longer wait, or `-wait=false` for the original admission-only acknowledgement. The `-batch-size` flag controls how many transactions must accumulate before processing; the default of 1 makes individual local requests complete immediately. Restart any sequencer built before this change because older servers do not support the waiting RPC.
+
+For a Raft cluster, point the client at a node with `-addr=localhost:12345` or `-addr=localhost:12346`.
+
+For a five node Raft demo, run `./scripts/build-local.sh` and then `./scripts/run-5-node-raft.sh`. The defaults are gRPC ports 12345–12349 and Raft ports 7000–7004. Run `./scripts/find-leader.sh` after election, submit through any node with `./bin/client -addr=localhost:12349`, and inspect `.local/raft-5/logs/`. Stop the cluster with `./scripts/stop-5-node-raft.sh`. The starter checks for port conflicts. To keep a single node on 12345 running, use `GRPC_BASE_PORT=12445 RAFT_BASE_PORT=7100 ./scripts/run-5-node-raft.sh`, then pass the same variables to the find-leader and stop scripts and connect to ports 12445–12449. Use `--fresh` only when you want to discard the previous local Raft state.
+
+### 4. Kubernetes Deployment (Autoscaling)
 
 The system is designed to run in a Kubernetes cluster using a `StatefulSet` for stable identities and a `HorizontalPodAutoscaler` (HPA) for load-based scaling.
 

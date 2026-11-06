@@ -8,6 +8,7 @@ package rpc
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"sync"
@@ -44,6 +45,9 @@ type Server struct {
 	mu         sync.RWMutex
 	proxyCache map[string]pb.RPCServiceClient // addr → cached gRPC client
 	conns      map[string]*grpc.ClientConn    // addr → underlying connection (for cleanup)
+	waitMu     sync.Mutex
+	waiters    map[[32]byte]chan *pb.ProcessResult
+	peerGRPC   map[string]string
 }
 
 // NewServer constructs a Server with the given ordering backend.
@@ -67,9 +71,80 @@ func NewServer(log sequencing.OrderedLog) *Server {
 		done:       make(chan struct{}),
 		proxyCache: make(map[string]pb.RPCServiceClient),
 		conns:      make(map[string]*grpc.ClientConn),
+		waiters:    make(map[[32]byte]chan *pb.ProcessResult),
+		peerGRPC:   make(map[string]string),
 	}
 
 	return s
+}
+
+// SetPeerGRPC maps Raft transport addresses to client-facing gRPC addresses.
+func (s *Server) SetPeerGRPC(peers map[string]string) { s.peerGRPC = peers }
+
+func (s *Server) leaderGRPC(raftAddress string) (string, error) {
+	if address := s.peerGRPC[raftAddress]; address != "" {
+		return address, nil
+	}
+	host, _, err := net.SplitHostPort(raftAddress)
+	if err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(host, "12345"), nil
+}
+
+// CompleteTx delivers the result only after the batch processor has attempted decryption.
+func (s *Server) CompleteTx(ciphertext []byte, result *pb.ProcessResult) {
+	key := sha256.Sum256(ciphertext)
+	s.waitMu.Lock()
+	ch := s.waiters[key]
+	delete(s.waiters, key)
+	s.waitMu.Unlock()
+	if ch != nil {
+		ch <- result
+	}
+}
+
+func (s *Server) SubmitTxAndWait(ctx context.Context, req *pb.SubmitRequest) (*pb.ProcessResult, error) {
+	if rl, ok := s.log.(*sequencing.RaftOrderedLog); ok && !rl.IsLeader() {
+		leader := rl.LeaderAddress()
+		if leader == "" {
+			return nil, fmt.Errorf("no leader available in cluster")
+		}
+		leaderGRPCAddr, err := s.leaderGRPC(leader)
+		if err != nil {
+			return nil, err
+		}
+		client, err := s.getProxyClient(leaderGRPCAddr)
+		if err != nil {
+			return nil, err
+		}
+		return client.SubmitTxAndWait(ctx, req)
+	}
+	key := sha256.Sum256(req.Ciphertext)
+	ch := make(chan *pb.ProcessResult, 1)
+	s.waitMu.Lock()
+	if _, exists := s.waiters[key]; exists {
+		s.waitMu.Unlock()
+		return nil, fmt.Errorf("identical transaction is already pending")
+	}
+	s.waiters[key] = ch
+	s.waitMu.Unlock()
+	defer func() {
+		s.waitMu.Lock()
+		if s.waiters[key] == ch {
+			delete(s.waiters, key)
+		}
+		s.waitMu.Unlock()
+	}()
+	if _, err := s.SubmitTx(ctx, req); err != nil {
+		return nil, err
+	}
+	select {
+	case result := <-ch:
+		return result, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // getProxyClient returns a cached gRPC client for addr, dialing it if this is
@@ -150,14 +225,10 @@ func (s *Server) SubmitTx(ctx context.Context, req *pb.SubmitRequest) (*pb.Submi
 				return nil, fmt.Errorf("no leader available in cluster")
 			}
 
-			// Derive leader gRPC address from its Raft address.
-			// e.g. 172.31.40.29:7000 → 172.31.40.29:12345
-			host, _, err := net.SplitHostPort(string(leaderRaftAddr))
+			leaderGRPCAddr, err := s.leaderGRPC(leaderRaftAddr)
 			if err != nil {
-				// Address has no port (unusual) — use as-is.
-				host = leaderRaftAddr
+				return nil, err
 			}
-			leaderGRPCAddr := net.JoinHostPort(host, "12345")
 
 			leaderClient, err := s.getProxyClient(leaderGRPCAddr)
 			if err != nil {
@@ -209,11 +280,10 @@ func (s *Server) JoinCluster(ctx context.Context, req *pb.JoinRequest) (*pb.Join
 			}, nil
 		}
 
-		host, _, err := net.SplitHostPort(string(leaderRaftAddr))
+		leaderGRPCAddr, err := s.leaderGRPC(leaderRaftAddr)
 		if err != nil {
-			host = leaderRaftAddr
+			return nil, err
 		}
-		leaderGRPCAddr := net.JoinHostPort(host, "12345")
 
 		leaderClient, err := s.getProxyClient(leaderGRPCAddr)
 		if err != nil {

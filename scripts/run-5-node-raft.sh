@@ -5,12 +5,29 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+GRPC_BASE_PORT="${GRPC_BASE_PORT:-12345}"
+RAFT_BASE_PORT="${RAFT_BASE_PORT:-7000}"
+if ! [[ "$GRPC_BASE_PORT" =~ ^[0-9]+$ && "$RAFT_BASE_PORT" =~ ^[0-9]+$ ]] ||
+   (( GRPC_BASE_PORT < 1024 || GRPC_BASE_PORT > 65531 || RAFT_BASE_PORT < 1024 || RAFT_BASE_PORT > 65531 )); then
+  echo "Both base ports must be integers between 1024 and 65531." >&2
+  exit 1
+fi
 STATE_DIR="${ROOT_DIR}/.local/raft-5"
+if [[ "$GRPC_BASE_PORT" != 12345 || "$RAFT_BASE_PORT" != 7000 ]]; then
+  STATE_DIR="${ROOT_DIR}/.local/raft-5-${GRPC_BASE_PORT}-${RAFT_BASE_PORT}"
+fi
 LOG_DIR="${STATE_DIR}/logs"
 PID_DIR="${STATE_DIR}/pids"
 DATA_DIR="${STATE_DIR}/data"
 
-PEERS="node-1=127.0.0.1:7000,node-2=127.0.0.1:7001,node-3=127.0.0.1:7002,node-4=127.0.0.1:7003,node-5=127.0.0.1:7004"
+PEERS=""
+GRPC_PEERS=""
+for index in 0 1 2 3 4; do
+  [[ -n "$PEERS" ]] && PEERS+=","
+  [[ -n "$GRPC_PEERS" ]] && GRPC_PEERS+=","
+  PEERS+="node-$((index + 1))=127.0.0.1:$((RAFT_BASE_PORT + index))"
+  GRPC_PEERS+="node-$((index + 1))=127.0.0.1:$((GRPC_BASE_PORT + index))"
+done
 
 mkdir -p "$LOG_DIR" "$PID_DIR" "$DATA_DIR"
 
@@ -34,6 +51,21 @@ if [[ ! -x "${ROOT_DIR}/bin/sequencer" ]]; then
   echo "bin/sequencer not found. Building binaries first."
   "${ROOT_DIR}/scripts/build-local.sh"
 fi
+
+# Refuse to launch a partial cluster when another service owns a required port.
+for index in 0 1 2 3 4; do
+  node_id="node-$((index + 1))"
+  pid_file="${PID_DIR}/${node_id}.pid"
+  if [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+    continue
+  fi
+  for port in "$((GRPC_BASE_PORT + index))" "$((RAFT_BASE_PORT + index))"; do
+    if lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | grep -q .; then
+      echo "Port $port is already in use; stop that process before starting the cluster." >&2
+      exit 1
+    fi
+  done
+done
 
 start_node() {
   local node_id="$1"
@@ -61,6 +93,7 @@ start_node() {
     "-raft-node-id=${node_id}"
     "-raft-bind=${raft_bind}"
     "-raft-peers=${PEERS}"
+	"-raft-grpc-peers=${GRPC_PEERS}"
     "-raft-data-dir=${node_data_dir}"
   )
 
@@ -74,27 +107,32 @@ start_node() {
   nohup "${args[@]}" >"$log_file" 2>&1 &
   local pid=$!
   echo "$pid" >"$pid_file"
+  sleep 0.3
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "${node_id} exited during startup; see ${log_file}" >&2
+    rm -f "$pid_file"
+    exit 1
+  fi
   echo "Started ${node_id} pid=${pid} grpc=${grpc_addr} raft=${raft_bind}"
 }
 
 echo "Starting 5-node sequencer cluster..."
-start_node node-1 :12345 127.0.0.1:7000 true
+start_node node-1 ":${GRPC_BASE_PORT}" "127.0.0.1:${RAFT_BASE_PORT}" true
 sleep 1
-start_node node-2 :12346 127.0.0.1:7001 false
-start_node node-3 :12347 127.0.0.1:7002 false
-start_node node-4 :12348 127.0.0.1:7003 false
-start_node node-5 :12349 127.0.0.1:7004 false
+for index in 1 2 3 4; do
+  start_node "node-$((index + 1))" ":$((GRPC_BASE_PORT + index))" "127.0.0.1:$((RAFT_BASE_PORT + index))" false
+done
 
 echo
 echo "Cluster state:"
 echo "  Logs: ${LOG_DIR}"
 echo "  PIDs: ${PID_DIR}"
-echo "  Node 1 gRPC: localhost:12345"
-echo "  Node 2 gRPC: localhost:12346"
-echo "  Node 3 gRPC: localhost:12347"
-echo "  Node 4 gRPC: localhost:12348"
-echo "  Node 5 gRPC: localhost:12349"
+for index in 0 1 2 3 4; do
+  echo "  Node $((index + 1)) gRPC: localhost:$((GRPC_BASE_PORT + index))"
+done
 echo
 echo "Useful commands:"
 echo "  tail -f ${LOG_DIR}/node-1.log"
-echo "  ./scripts/stop-5-node-raft.sh"
+echo "  GRPC_BASE_PORT=${GRPC_BASE_PORT} RAFT_BASE_PORT=${RAFT_BASE_PORT} ./scripts/find-leader.sh"
+echo "  ./bin/client -addr=localhost:$((GRPC_BASE_PORT + 4))"
+echo "  GRPC_BASE_PORT=${GRPC_BASE_PORT} RAFT_BASE_PORT=${RAFT_BASE_PORT} ./scripts/stop-5-node-raft.sh"

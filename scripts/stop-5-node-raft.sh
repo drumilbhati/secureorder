@@ -3,7 +3,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PID_DIR="${ROOT_DIR}/.local/raft-5/pids"
+GRPC_BASE_PORT="${GRPC_BASE_PORT:-12345}"
+RAFT_BASE_PORT="${RAFT_BASE_PORT:-7000}"
+STATE_DIR="${ROOT_DIR}/.local/raft-5"
+if [[ "$GRPC_BASE_PORT" != 12345 || "$RAFT_BASE_PORT" != 7000 ]]; then
+  STATE_DIR="${ROOT_DIR}/.local/raft-5-${GRPC_BASE_PORT}-${RAFT_BASE_PORT}"
+fi
+PID_DIR="${STATE_DIR}/pids"
 
 if [[ ! -d "$PID_DIR" ]]; then
   echo "No PID directory found at $PID_DIR"

@@ -35,7 +35,8 @@ func main() {
 	pair := flag.String("pair", "ETH/USDC", "trading pair used when -payload is empty")
 	amount := flag.Float64("amount", 1.5, "trade amount used when -payload is empty")
 	price := flag.Float64("price", 3200.0, "trade price used when -payload is empty")
-	timeout := flag.Duration("timeout", 5*time.Second, "RPC timeout")
+	timeout := flag.Duration("timeout", 30*time.Second, "RPC timeout, including processing wait")
+	wait := flag.Bool("wait", true, "wait for batch processing and show the result")
 	flag.Parse()
 
 	// ── Connect to sequencer ───────────────────────────────────────────────
@@ -98,12 +99,21 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
-	res, err := client.SubmitTx(ctx, &pb.SubmitRequest{
-		Ciphertext: ciphertext,
-	})
+	if *wait {
+		fmt.Printf("Submitting encrypted request to %s and waiting for processing...\n", *addr)
+		result, err := client.SubmitTxAndWait(ctx, &pb.SubmitRequest{Ciphertext: ciphertext})
+		if err != nil {
+			log.Fatalf("processing did not complete: %v", err)
+		}
+		if !result.Processed {
+			log.Fatalf("sequencer rejected transaction %d: %s", result.SequenceId, result.ErrorMessage)
+		}
+		fmt.Printf("Processed ✓\nSequence ID: %d\nBatch commitment: %s\nPayload: %s\n", result.SequenceId, result.BatchCommitment, txPayload)
+		return
+	}
+	res, err := client.SubmitTx(ctx, &pb.SubmitRequest{Ciphertext: ciphertext})
 	if err != nil {
 		log.Fatalf("RPC failed: %v", err)
 	}
-
 	fmt.Printf("Submitted to %s: accepted=%v payload=%q\n", *addr, res.Accepted, txPayload)
 }
