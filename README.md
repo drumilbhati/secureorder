@@ -316,7 +316,104 @@ The client waits for decryption and displays its sequence ID and batch commitmen
 
 For a Raft cluster, point the client at a node with `-addr=localhost:12345` or `-addr=localhost:12346`.
 
-For a five node Raft demo, run `./scripts/build-local.sh` and then `./scripts/run-5-node-raft.sh`. The defaults are gRPC ports 12345–12349 and Raft ports 7000–7004. Run `./scripts/find-leader.sh` after election, submit through any node with `./bin/client -addr=localhost:12349`, and inspect `.local/raft-5/logs/`. Stop the cluster with `./scripts/stop-5-node-raft.sh`. The starter checks for port conflicts. To keep a single node on 12345 running, use `GRPC_BASE_PORT=12445 RAFT_BASE_PORT=7100 ./scripts/run-5-node-raft.sh`, then pass the same variables to the find-leader and stop scripts and connect to ports 12445–12449. Use `--fresh` only when you want to discard the previous local Raft state.
+### Five-node Raft cluster and separate random-node client
+
+Run all commands below from the repository root. The server and client have separate lifecycles:
+
+| Script | What it does | When it finishes |
+| --- | --- | --- |
+| `scripts/run-5-node-raft.sh` | Starts five servers in the background; records PIDs and logs. Sends no requests. | Returns after startup; servers keep running. |
+| `scripts/client-5-node-raft.sh` | Sends encrypted requests, choosing a random node for every request. | Runs until Ctrl+C, or until `REQUESTS` attempts finish. Servers keep running. |
+| `scripts/stop-5-node-raft.sh` | Stops the five servers using their saved PIDs. | Returns after sending the stop signals. |
+
+**1. Build and start the servers.** Stop any single-node sequencer using port 12345 first, then run:
+
+```bash
+./scripts/build-local.sh
+./scripts/run-5-node-raft.sh
+```
+
+The start script returns to your prompt. This is expected: the servers run in the background, including after you close that terminal. They remain running until explicitly stopped or a server process exits. The script does not supervise or automatically restart crashed servers. Running the start script again skips nodes that are already running.
+
+The default node addresses are:
+
+| Node | Client-facing gRPC address | Internal Raft address |
+| --- | --- | --- |
+| node-1 | `localhost:12345` | `127.0.0.1:7100` |
+| node-2 | `localhost:12346` | `127.0.0.1:7101` |
+| node-3 | `localhost:12347` | `127.0.0.1:7102` |
+| node-4 | `localhost:12348` | `127.0.0.1:7103` |
+| node-5 | `localhost:12349` | `127.0.0.1:7104` |
+
+Allow a few seconds for leader election, then check the leader and inspect server logs:
+
+```bash
+./scripts/find-leader.sh
+tail -f .local/raft-5-12345-7100/logs/node-1.log
+```
+
+Press Ctrl+C to stop viewing logs; the servers keep running. The Raft ports avoid macOS Control Center's port 7000.
+
+**2. Run the client separately.** In the same terminal after startup, or in another terminal at the repository root, run:
+
+```bash
+./scripts/client-5-node-raft.sh
+```
+
+For each request, the script picks one of the five gRPC addresses randomly and prints the chosen node. A node can be chosen more than once in a row. If the chosen node is a follower, it forwards the submission to the Raft leader. The client waits for processing and displays the sequence ID and batch commitment before sending another request.
+
+By default, requests continue indefinitely with a one-second pause after each completed attempt. **Press Ctrl+C to stop only the client. All five servers remain running**, and you can run the client again whenever needed.
+
+To send exactly 10 requests and then exit:
+
+```bash
+REQUESTS=10 ./scripts/client-5-node-raft.sh
+```
+
+To change the delay and trade parameters:
+
+```bash
+REQUESTS=10 INTERVAL=0.5 ./scripts/client-5-node-raft.sh -side=SELL -pair=ETH/USDC -amount=2 -price=3200 -timeout=10s
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `REQUESTS` | `0` | Number of request attempts; `0` means continue until Ctrl+C. |
+| `INTERVAL` | `1` | Seconds to pause between completed attempts; `0` removes the pause. |
+| `GRPC_BASE_PORT` | `12345` | First of five consecutive gRPC ports; must match the server configuration. |
+| Client flags | Defaults from `bin/client` | Pass trade flags, `-payload`, `-pubkey`, `-timeout`, or `-wait=false` after the script name. The script chooses `-addr` itself. |
+
+Requests are sequential. `INTERVAL` is a delay after each attempt, not a guaranteed request rate. Failed requests are reported; the script continues with a new random choice for the next request. A finite run exits with an error if any request failed. Use `./scripts/client-5-node-raft.sh --help` to see usage.
+
+To submit a single request to a specific node instead of using random selection:
+
+```bash
+./bin/client -addr=localhost:12349 -timeout=60s
+```
+
+**3. Stop the servers explicitly when finished.** Stop the continuous client with Ctrl+C first, then run:
+
+```bash
+./scripts/stop-5-node-raft.sh
+```
+
+The Raft data is retained for the next startup. Use `./scripts/run-5-node-raft.sh --fresh` only when you intend to stop the selected cluster and discard its previous local Raft data.
+
+**Using different ports.** If port 12345 is occupied by a single-node server you want to keep running, use a different gRPC base port consistently:
+
+```bash
+# Start a cluster on gRPC ports 12445–12449 and Raft ports 7100–7104.
+GRPC_BASE_PORT=12445 ./scripts/run-5-node-raft.sh
+GRPC_BASE_PORT=12445 ./scripts/find-leader.sh
+
+# Run its client separately; Ctrl+C stops only the client.
+GRPC_BASE_PORT=12445 ./scripts/client-5-node-raft.sh
+
+# Run this when you want to stop that cluster.
+GRPC_BASE_PORT=12445 ./scripts/stop-5-node-raft.sh
+```
+
+If you also need different Raft ports, set the same `RAFT_BASE_PORT` on the start, leader, and stop commands. The client only needs `GRPC_BASE_PORT`. The starter checks for port conflicts. Logs, PIDs, and data for custom ports are stored under `.local/raft-5-<GRPC_BASE_PORT>-<RAFT_BASE_PORT>/` (the legacy combination `12345`/`7000` uses `.local/raft-5/`).
 
 ### 4. Kubernetes Deployment (Autoscaling)
 

@@ -6,10 +6,15 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 GRPC_BASE_PORT="${GRPC_BASE_PORT:-12345}"
-RAFT_BASE_PORT="${RAFT_BASE_PORT:-7000}"
+RAFT_BASE_PORT="${RAFT_BASE_PORT:-7100}"
+BATCH_SIZE="${BATCH_SIZE:-1}"
 if ! [[ "$GRPC_BASE_PORT" =~ ^[0-9]+$ && "$RAFT_BASE_PORT" =~ ^[0-9]+$ ]] ||
    (( GRPC_BASE_PORT < 1024 || GRPC_BASE_PORT > 65531 || RAFT_BASE_PORT < 1024 || RAFT_BASE_PORT > 65531 )); then
   echo "Both base ports must be integers between 1024 and 65531." >&2
+  exit 1
+fi
+if ! [[ "$BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "BATCH_SIZE must be a positive integer." >&2
   exit 1
 fi
 STATE_DIR="${ROOT_DIR}/.local/raft-5"
@@ -95,6 +100,7 @@ start_node() {
     "-raft-peers=${PEERS}"
 	"-raft-grpc-peers=${GRPC_PEERS}"
     "-raft-data-dir=${node_data_dir}"
+    "-batch-size=${BATCH_SIZE}"
   )
 
   if [[ "$bootstrap" == "true" ]]; then
@@ -104,7 +110,7 @@ start_node() {
   # Make sure we export LD_LIBRARY_PATH for the sequencer
   export LD_LIBRARY_PATH="${ROOT_DIR}/cpp/build/lib:${LD_LIBRARY_PATH:-}"
 
-  nohup "${args[@]}" >"$log_file" 2>&1 &
+  nohup "${args[@]}" < /dev/null >"$log_file" 2>&1 &
   local pid=$!
   echo "$pid" >"$pid_file"
   sleep 0.3
@@ -116,7 +122,7 @@ start_node() {
   echo "Started ${node_id} pid=${pid} grpc=${grpc_addr} raft=${raft_bind}"
 }
 
-echo "Starting 5-node sequencer cluster..."
+echo "Starting 5-node sequencer cluster (batch size: ${BATCH_SIZE})..."
 start_node node-1 ":${GRPC_BASE_PORT}" "127.0.0.1:${RAFT_BASE_PORT}" true
 sleep 1
 for index in 1 2 3 4; do
@@ -131,8 +137,10 @@ for index in 0 1 2 3 4; do
   echo "  Node $((index + 1)) gRPC: localhost:$((GRPC_BASE_PORT + index))"
 done
 echo
+echo "Servers are running in the background and stay up until explicitly stopped."
+echo
 echo "Useful commands:"
 echo "  tail -f ${LOG_DIR}/node-1.log"
 echo "  GRPC_BASE_PORT=${GRPC_BASE_PORT} RAFT_BASE_PORT=${RAFT_BASE_PORT} ./scripts/find-leader.sh"
-echo "  ./bin/client -addr=localhost:$((GRPC_BASE_PORT + 4))"
+echo "  GRPC_BASE_PORT=${GRPC_BASE_PORT} ./scripts/client-5-node-raft.sh"
 echo "  GRPC_BASE_PORT=${GRPC_BASE_PORT} RAFT_BASE_PORT=${RAFT_BASE_PORT} ./scripts/stop-5-node-raft.sh"

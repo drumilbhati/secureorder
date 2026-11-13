@@ -189,10 +189,10 @@ This is acceptable only for local development/testing.
 For local Raft-only testing:
 
 ```bash
-./scripts/run-5-node-raft.sh --fresh
+./scripts/run-5-node-raft.sh
 ```
 
-This starts 5 nodes locally with separate gRPC and Raft ports.
+This starts 5 nodes locally with gRPC ports 12345–12349 and Raft ports 7100–7104. Run `./scripts/find-leader.sh` after election and `./scripts/stop-5-node-raft.sh` when finished. Set `RAFT_BASE_PORT` on all three scripts if you need another Raft range. Use `--fresh` only when you intend to discard the previous local Raft state.
 
 ## 2. Local Cluster with EVM Integration
 

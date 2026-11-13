@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GRPC_BASE_PORT="${GRPC_BASE_PORT:-12345}"
-RAFT_BASE_PORT="${RAFT_BASE_PORT:-7000}"
+RAFT_BASE_PORT="${RAFT_BASE_PORT:-7100}"
 STATE_DIR="${ROOT_DIR}/.local/raft-5"
 if [[ "$GRPC_BASE_PORT" != 12345 || "$RAFT_BASE_PORT" != 7000 ]]; then
   STATE_DIR="${ROOT_DIR}/.local/raft-5-${GRPC_BASE_PORT}-${RAFT_BASE_PORT}"
